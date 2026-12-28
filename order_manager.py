@@ -21,6 +21,7 @@ from angelone_api import AngelOneAPI
 from logger import get_logger, log_decision, log_structured
 from trade_execution_logger import log_order_requested, order_cancelled
 from trade_journal import record_trade
+from sl_execution_plan import SLExecutionPlan
 from utils import OptionContract, Position, PositionState, TradeSide, TRAIL_TRIGGER_POINTS
 
 _log = get_logger("order_manager")
@@ -30,16 +31,16 @@ def _custom_ladder_locked_profit(profit: float) -> Optional[float]:
     # V2.1 custom trailing ladder:
     #   Initial SL = entry - 2.0 (fixed for every trade)
     #   Below profit +3: no ladder move, SL stays at entry - 2.0
-    #   profit >= +3  -> lock SL at entry + 1
+    #   profit >= +3  -> lock SL at entry + 2
     #   profit >= +8  -> lock SL at entry + 5
     #   profit >= +10 -> lock SL at entry + 8  (+10 target - 2)
     #   profit >= +15 -> lock SL at entry + 13, then every +5 target SL = target - 2
     if profit < 3.0:
         return None
     if profit < 8.0:
-        return 1.0
+        return 2.0          # SL locks at entry + 2
     if profit < 10.0:
-        return 5.0
+        return 5.0          # SL locks at entry + 5
     # From +10 onward: every +5 target, SL = target - 2
     rung = int(profit // 5) * 5
     return float(rung - 2)
@@ -68,6 +69,15 @@ class OrderManager:
         self._exit_order_ids: dict[str, str] = {}
         self._tick_peaks: dict[str, float] = {}
         self._lock = threading.Lock()
+        self._sl_plan = SLExecutionPlan(
+            kite=self.kite,
+            place_sl_order=self._place_sl_order,
+            cancel_sl_order=self._cancel_sl_order,
+            cancel_sl_and_market_exit=self._cancel_sl_and_market_exit,
+            finalize_closed_position=self._finalize_closed_position,
+            get_order_status=self._get_order_status,
+            paper_mode=self._is_paper_mode(),
+        )
 
     def _is_paper_mode(self) -> bool:
         return CONFIG.mode == TradingMode.PAPER
@@ -1001,6 +1011,14 @@ class OrderManager:
             position.finalized = True
 
         exit_price = position.exit_avg_price if position.exit_avg_price > 0 else position.entry_price
+        if position.exit_avg_price <= 0 and self._get_ltp:
+            ltp = self._get_ltp(symbol)
+            if ltp and ltp > 0:
+                exit_price = ltp
+                _log.info("Using last known LTP as exit price for %s: %.2f (no fill price recovered)", symbol, ltp)
+
+        if not position.exit_reason:
+            position.exit_reason = "RECONCILED_CLOSED"
         pnl = self._compute_pnl(position, exit_price)
         result = ExitResult(pnl=pnl, reason=position.exit_reason or "CLOSED", exit_price=exit_price,
                             strike=getattr(position.contract, 'strike', None), option_type=getattr(position.contract, 'option_type', None),
@@ -1310,56 +1328,11 @@ class OrderManager:
         if position.state != PositionState.OPEN:
             return
 
-        MAX_SL_REPAIR_RETRIES = 0  # No retries — immediate market exit on any SL issue
-
         ltp = self._get_ltp(symbol) if self._get_ltp else None
-
-        # SL-limit order at exchange handles SL trigger. Watchdog only intervenes if SL order is lost.
-        pass
-
-
-        sl_order_id = position.sl_order_id
-        if not sl_order_id:
-            _log.warning("SL_WATCHDOG_REPAIR_REQUIRED | symbol=%s | reason=SL_MISSING | immediate market exit", symbol)
-            self._cancel_sl_and_market_exit(symbol, position, "SL_MISSING_IMMEDIATE")
+        if ltp is None or ltp <= 0:
             return
 
-        try:
-            sl_status = self._get_order_status(sl_order_id)
-        except Exception:
-            _log.exception("SL_WATCHDOG_CHECK | symbol=%s | order_id=%s | failed to fetch status", symbol, sl_order_id)
-            return
-
-        if sl_status is None:
-            sl_status = "UNKNOWN"
-
-        _log.info(
-            "SL_WATCHDOG_CHECK | symbol=%s | position_qty=%d | sl_order_id=%s | sl_status=%s | sl_trigger=%.2f | current_price=%.2f",
-            symbol, position.quantity, sl_order_id, sl_status, position.stop_loss, ltp or 0.0,
-        )
-
-        if sl_status in ("COMPLETE", "FILLED"):
-            _log.info("SL_WATCHDOG_OK | symbol=%s | SL filled -> reconcile", symbol)
-            self._reconcile_position(position)
-            if position.state == PositionState.CLOSED:
-                self._finalize_closed_position(symbol, position)
-            return
-
-        # TRIGGER PENDING is NORMAL for an SL-limit order (SL hasn't been hit yet).
-        # Only fire market exit if the SL order is lost/broken (UNKNOWN, REJECTED, CANCELLED, API_ERROR).
-        if sl_status in ("TRIGGER PENDING", "OPEN", "ACCEPTED", "PENDING"):
-            # SL order is alive and pending — validate it, keep position open
-            sl_details = self._get_order_details(sl_order_id)
-            if sl_details:
-                if not self._validate_sl_order(symbol, position, sl_details):
-                    return
-            _log.info("SL_WATCHDOG_OK | symbol=%s | order_id=%s | status=%s | pending (normal)", symbol, sl_order_id, sl_status)
-            return
-
-        # Any other non-filled status (UNKNOWN, REJECTED, CANCELLED, API_ERROR) → immediate market exit
-        _log.warning("SL_WATCHDOG_REPAIR_REQUIRED | symbol=%s | order_id=%s | status=%s | immediate market exit", symbol, sl_order_id, sl_status)
-        self._cancel_sl_and_market_exit(symbol, position, f"SL_{sl_status}_IMMEDIATE")
-        return
+        self._sl_plan.tick(symbol, position, ltp)
 
     def _get_order_details(self, order_id: str) -> Optional[dict]:
         try:
@@ -1522,6 +1495,8 @@ class OrderManager:
             position.exit_reason = reason
             position.exit_requested_quantity = position.quantity
             position.exit_requested_at = datetime.now().isoformat()
+            position.exit_filled_quantity = 0
+            position.exit_remaining_quantity = position.quantity
             position.state = PositionState.EXIT_MARKET_FALLBACK
             position.exit_market_fallback_used = True
             position.exit_fallback_quantity = position.quantity

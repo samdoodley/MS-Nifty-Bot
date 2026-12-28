@@ -104,21 +104,23 @@ class TradingBot:
         # Start Telegram control BEFORE Kite auth so /login and /token work even
         # when the daily access token has expired. The control loop is a daemon
         # thread and stays reachable while we retry authentication below.
-        ctrl_thread = threading.Thread(target=start_control_loop, daemon=True)
-        ctrl_thread.start()
-        _log.info("Telegram control enabled - use /start, /stop, /status from your bot")
+        # Telegram control disabled during login to keep terminal clean for request_token input.
+        # Re-enable later by uncommenting:
+        # ctrl_thread = threading.Thread(target=start_control_loop, daemon=True)
+        # ctrl_thread.start()
+        _log.info("Telegram control disabled during login (enable later if needed).")
 
-        # Authenticate with retries instead of aborting, so the bot stays up and
-        # picks up a fresh token sent via Telegram (/login -> /token <request_token>).
+        # Authenticate via KiteAPI (handles cached token, env token, or interactive
+        # request_token flow with browser URL output).
         while True:
             try:
                 self.kite.login()
                 break
             except Exception:
-                _log.exception("Kite login failed - retrying in background (send /login then /token <request_token> via Telegram)")
+                _log.warning("Kite login failed - retrying in 10s...")
                 if _shutdown.is_set():
                     return
-                _time.sleep(60)
+                _time.sleep(10)
 
         if CONFIG.mode == TradingMode.LIVE:
             margin = self.margin_mgr.get_available_margin()

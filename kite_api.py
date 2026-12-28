@@ -46,6 +46,7 @@ class KiteAPI:
         self._paper_equity: float = 0.0
         self._paper_initial_equity: float = 0.0
         self._paper_fill_ratio: float = 1.0
+        self.access_token: str = ""
 
     def _simulate_fill(self, order: dict) -> tuple[int, float]:
         order_type = order.get("order_type", "LIMIT")
@@ -188,49 +189,76 @@ class KiteAPI:
     def login(self) -> None:
         """
         Login to Zerodha Kite. If access token is cached or provided via env, use it.
-        Otherwise expect to be logged in externally (Kite requires request_token flow).
+        Otherwise open the login URL and wait for the request token interactively.
         """
         _log.info("MODE=%s | DATA=Real Kite Live | ORDERS=%s", CONFIG.mode.value, "SIMULATED (Paper)" if self._paper_mode else "REAL (Broker)")
-        
+
         # Try cached token first
         cached = self._load_cached_token()
         if cached and cached.get("access_token"):
             try:
                 self.kite.set_access_token(cached["access_token"])
+                self.access_token = cached["access_token"]
                 profile = self.kite.profile()
                 _log.info("Using Cached Token")
                 _log.info("Authentication Successful")
                 return
             except Exception:
-                _log.info("Cached Kite token expired")
+                _log.info("Cached Token Expired - Requesting New Login")
 
         # Try token from env/config
         if CONFIG.kite.access_token:
             try:
                 self.kite.set_access_token(CONFIG.kite.access_token)
+                self.access_token = CONFIG.kite.access_token
                 profile = self.kite.profile()
                 _log.info("Authentication Successful")
                 return
             except Exception as exc:
                 raise KiteAuthError(f"Kite login failed with access token: {exc}") from exc
 
-        # If request_token provided, generate session
-        if CONFIG.kite.request_token and CONFIG.kite.api_secret:
-            try:
-                data = self.kite.generate_session(CONFIG.kite.request_token, api_secret=CONFIG.kite.api_secret)
-                access_token = data.get("access_token")
-                if not access_token:
-                    raise KiteAuthError("Kite login response missing access_token")
-                self.kite.set_access_token(access_token)
-                self._save_cached_token(access_token)
-                _log.info("Authentication Successful")
-                return
-            except Exception as exc:
-                raise KiteAuthError(f"Kite login failed: {exc}") from exc
+        # Open login URL and wait for request token interactively
+        _log.info("Opening Zerodha Login URL")
+        import webbrowser
+        import sys
+        login_url = self.kite.login_url()
+        print(">>> Browser opened. If it didn't open, paste this URL manually:")
+        print("    " + login_url)
+        try:
+            webbrowser.open(login_url)
+        except Exception:
+            pass
 
-        raise KiteAuthError(
-            "Missing Kite credentials. Set KITE_API_KEY, KITE_API_SECRET and either KITE_ACCESS_TOKEN or complete login flow with request_token"
-        )
+        _log.info("Waiting for Request Token")
+        print("After login, paste the full redirect URL or just the request_token below.")
+        rt_input = input("Paste redirect URL or request_token: ").strip()
+
+        # Extract request_token from full redirect URL if needed
+        rt = rt_input
+        if "request_token=" in rt_input:
+            try:
+                from urllib.parse import urlparse, parse_qs
+                parsed = urlparse(rt_input)
+                qs = parse_qs(parsed.query)
+                rt = qs.get("request_token", [rt_input])[0]
+            except Exception:
+                pass
+
+        if not rt:
+            raise KiteAuthError("No request_token provided")
+
+        try:
+            data = self.kite.generate_session(rt, api_secret=CONFIG.kite.api_secret)
+            access_token = data.get("access_token")
+            if not access_token:
+                raise KiteAuthError("Kite login response missing access_token")
+            self.kite.set_access_token(access_token)
+            self.access_token = access_token
+            self._save_cached_token(access_token)
+            _log.info("Authentication Successful")
+            return
+        except Exception as exc:
+            raise KiteAuthError(f"Kite login failed: {exc}") from exc
 
     def _tokens_path(self) -> Path:
         return CONFIG.kite.tokens_path
@@ -540,7 +568,7 @@ class KiteAPI:
         try:
             self._ticker = KiteTicker(
                 CONFIG.kite.api_key,
-                CONFIG.kite.access_token,
+                self.access_token,
                 debug=False,
                 reconnect=True,
                 reconnect_max_tries=50,

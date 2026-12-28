@@ -27,7 +27,7 @@ _log = get_logger("margin_manager")
 
 # Dynamic lot sizing: always use the maximum lots up to LOTS_MAX, and once the
 # maximum is taken on a given trading day, keep that size for the rest of the day.
-LOTS_MAX = 3
+LOTS_MAX = 5
 _LOT_LOCK_DIR = Path.home() / ".nifty_bot"
 
 

@@ -24,7 +24,7 @@ from datetime import time
 
 from dotenv import load_dotenv
 
-load_dotenv()
+load_dotenv(override=True)
 
 
 # ============================================================
@@ -87,7 +87,7 @@ class AngelOneConfig:
 
 @dataclass(frozen=True)
 class CapitalConfig:
-    configured_capital: float = 30000.0   # 30k base capital
+    configured_capital: float = 80000.0   # 80k base capital
     product_type: str = "MIS"               # intraday only
     max_exposure_pct_of_margin: float = 0.90  # never use more than 90% of
                                                # available margin on one trade
@@ -248,10 +248,10 @@ class TradeManagementConfig:
 
     enable_custom_trailing_ladder: bool = True
     custom_ladder_rungs: tuple = (
-        (3.0, 1.0, False),    # profit >= +3  -> lock SL at entry + 1
-        (8.0, 5.0, False),    # profit >= +8  -> lock SL at entry + 5
-        (10.0, 8.0, False),   # profit >= +10 -> lock SL at entry + 8
-        (15.0, 13.0, False),  # profit >= +15 -> lock SL at entry + 13, then every +5 target SL = target - 2
+        (3.0, 2.0),    # profit >= +3  -> lock SL at entry + 2
+        (8.0, 5.0),    # profit >= +8  -> lock SL at entry + 5
+        (10.0, 8.0),   # profit >= +10 -> lock SL at entry + 8  (+10 target - 2)
+        (15.0, 13.0),  # profit >= +15 -> lock SL at entry + 13, then every +5 -> SL = target - 2
     )
 
 
