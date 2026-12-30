@@ -350,7 +350,7 @@ class DashboardConfig:
 class BacktestConfig:
     data_dir: Path = Path.home() / ".nifty_bot" / "backtest_data"
     results_dir: Path = Path.home() / ".nifty_bot" / "backtest_results"
-    starting_equity: float = 30000.0  # Paper trading capital for ₹30,000
+    starting_equity: float = 80000.0  # Paper trading capital for ₹80,000
     commission_per_lot: float = 40.0        # round-trip brokerage + charges estimate
     slippage_points: float = 0.5            # applied to entries/exits in backtest
 

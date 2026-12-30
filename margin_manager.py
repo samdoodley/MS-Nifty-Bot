@@ -116,34 +116,20 @@ class MarginManager:
         if margin_per_lot_estimate <= 0:
             margin_per_lot_estimate = premium * lot_size
 
-        # Dynamic lot sizing: maximise lots up to LOTS_MAX using available margin
-        # (only a small untouched buffer; no 90% haircut), so we always use the
-        # maximum affordable. 3 if margin allows, else 2, else 1.
+        # Fixed lot sizing: always use LOTS_MAX (5) lots per trade
+        # margin_per_lot_estimate is only logged for visibility
         usable_margin = max(available_margin, 0.0)
-        max_lots_by_margin = int(usable_margin // margin_per_lot_estimate) if margin_per_lot_estimate > 0 else 0
+        margin_required_estimate = margin_per_lot_estimate * LOTS_MAX
 
-        # Once the maximum (3) has been taken today, keep 3 lots for the rest
-        # of the day - no loss-reduction or opening-window reduction.
-        today = _date.today().isoformat()
-        if self._lock.get("date") != today:
-            self._lock = {"date": today, "lots": 0}
-            _save_lot_lock(self._lock)
-
-        if int(self._lock.get("lots", 0)) >= LOTS_MAX:
-            lots = LOTS_MAX
-        else:
-            lots = min(LOTS_MAX, max_lots_by_margin)
-            if lots >= LOTS_MAX:
-                self._lock = {"date": today, "lots": LOTS_MAX}
-                _save_lot_lock(self._lock)
-        lots = max(lots, 0)
-
-        if lots <= 0:
-            log_decision("SIZING_REJECTED", reason="INSUFFICIENT_MARGIN", lots=0,
+        # Check if margin is sufficient for LOTS_MAX lots
+        if usable_margin < margin_required_estimate:
+            log_decision("SIZING_REJECTED", reason="INSUFFICIENT_MARGIN_FOR_FIXED_LOTS", lots=0,
                          margin_per_lot=round(margin_per_lot_estimate, 2),
-                         usable_margin=round(usable_margin, 2),
-                         available_margin=round(available_margin, 2))
-            return SizingResult(0, 0, 0.0, 0.0, available_margin, rejected_reason="INSUFFICIENT_MARGIN")
+                         margin_required=round(margin_required_estimate, 2),
+                         usable_margin=round(usable_margin, 2))
+            return SizingResult(0, 0, 0.0, 0.0, available_margin, rejected_reason="INSUFFICIENT_MARGIN_FOR_FIXED_LOTS")
+
+        lots = LOTS_MAX
 
         quantity = round_down_to_lot(lots * lot_size, lot_size) if CONFIG.sizing.round_lots_down else lots * lot_size
         lots = quantity // lot_size if lot_size else 0
