@@ -27,7 +27,7 @@ _log = get_logger("margin_manager")
 
 # Dynamic lot sizing: always use the maximum lots up to LOTS_MAX, and once the
 # maximum is taken on a given trading day, keep that size for the rest of the day.
-LOTS_MAX = 3
+LOTS_MAX = 10
 _LOT_LOCK_DIR = Path.home() / ".nifty_bot"
 
 
@@ -116,7 +116,7 @@ class MarginManager:
         if margin_per_lot_estimate <= 0:
             margin_per_lot_estimate = premium * lot_size
 
-        # Fixed lot sizing: always use LOTS_MAX (3) lots per trade
+        # Fixed lot sizing: always use LOTS_MAX (10) lots per trade
         # margin_per_lot_estimate is only logged for visibility
         usable_margin = max(available_margin, 0.0)
         margin_required_estimate = margin_per_lot_estimate * LOTS_MAX
