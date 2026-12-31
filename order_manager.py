@@ -10,6 +10,7 @@ square-off).
 
 from __future__ import annotations
 
+import math
 import threading
 import time as _time
 from dataclasses import dataclass, field
@@ -68,6 +69,7 @@ class OrderManager:
         self._entry_order_ids: dict[str, str] = {}
         self._exit_order_ids: dict[str, str] = {}
         self._tick_peaks: dict[str, float] = {}
+        self._tick_cache: dict[str, float] = {}
         self._lock = threading.Lock()
         self._sl_plan = SLExecutionPlan(
             kite=self.kite,
@@ -1464,16 +1466,124 @@ class OrderManager:
         _log.warning("SL_RECOVERY_ATTEMPTED | symbol=%s | reason=%s | action=market_exit", symbol, reason)
         self._fire_market_exit(symbol, position, f"SL_RECOVERY_{reason}")
 
+    # ------------------------------------------------------------
+    # Emergency-exit helpers (marketable LIMIT SELL fallback)
+    # ------------------------------------------------------------
+
+    def _round_to_tick(self, price: float, tick_size: float) -> float:
+        """Floor a price to the exchange tick size (keeps a SELL marketable)."""
+        if not tick_size or tick_size <= 0:
+            return round(price, 2)
+        steps = math.floor(price / tick_size + 1e-9)
+        return round(steps * tick_size, 2)
+
+    def _marketable_sell_limit_price(
+        self,
+        ltp: Optional[float],
+        buffer_pct: float,
+        tick_size: float,
+        price_limits: Optional[tuple[float, float]] = None,
+    ) -> float:
+        """Marketable LIMIT SELL price for closing a bought option.
+
+        A SELL limit must be AT OR BELOW LTP to cross the bid, so we step below
+        LTP by the configured buffer and floor to the tick. We never use LTP +
+        buffer (that would be a non-marketable/incorrect SELL). When price
+        limits are known we clamp inside the band.
+        """
+        if ltp is None or ltp <= 0:
+            return 0.0
+        base = ltp * (1.0 - max(0.0, buffer_pct))
+        price = self._round_to_tick(base, tick_size)
+        # Ensure it stays strictly below LTP so it can execute against the bid.
+        if price >= ltp:
+            price = self._round_to_tick(ltp - tick_size, tick_size)
+        if price <= 0:
+            price = self._round_to_tick(ltp, tick_size)
+        if price_limits:
+            low, high = price_limits
+            if low and price < low:
+                price = self._round_to_tick(low, tick_size)
+            if high and price > high:
+                price = self._round_to_tick(high, tick_size)
+        return round(price, 2)
+
+    def _get_tick_size(self, symbol: str) -> float:
+        cached = self._tick_cache.get(symbol)
+        if cached:
+            return cached
+        tick = 0.05  # NIFTY options default tick
+        try:
+            instruments = self.kite.instruments(
+                getattr(CONFIG.instrument, "option_exchange", "NFO")
+            )
+            if isinstance(instruments, list):
+                for inst in instruments:
+                    if inst.get("tradingsymbol") == symbol:
+                        tick = float(inst.get("tick_size") or 0.05)
+                        break
+        except Exception:
+            _log.debug("Could not fetch tick size for %s; defaulting to %.2f", symbol, tick)
+        self._tick_cache[symbol] = tick
+        return tick
+
+    def _remaining_exit_qty(self, position: Position, broker_qty: Optional[int]) -> int:
+        """Remaining qty to sell, never exceeding the open position (respects fills)."""
+        filled = max(0, position.exit_filled_quantity or 0)
+        remaining = max(0, position.quantity - filled)
+        if self._is_paper_mode():
+            return remaining
+        if broker_qty is None or broker_qty < 0:
+            return remaining
+        if broker_qty == 0:
+            return 0
+        return min(remaining, broker_qty)
+
+    def _reset_exit_to_open(self, position: Position) -> None:
+        with self._lock:
+            if position.state in (
+                PositionState.EXIT_LIMIT_PLACED, PositionState.EXIT_LIMIT_PARTIAL,
+                PositionState.EXIT_MARKET_FALLBACK, PositionState.EXIT_PENDING,
+            ):
+                position.state = PositionState.OPEN
+            position.exit_order_id = None
+            position.exit_limit_order_id = None
+            position.exit_reason = ""
+            position.exit_requested_quantity = 0
+            position.exit_filled_quantity = 0
+            position.exit_remaining_quantity = 0
+            position.exit_avg_price = 0.0
+            position.exit_requested_at = None
+            position.exit_filled_at = None
+            position.exit_market_fallback_used = False
+            position.exit_fallback_quantity = 0
+
     def _fire_market_exit(self, symbol: str, position: Position, reason: str) -> None:
-        transaction_type = "SELL"
-        fill_price = 0.0
-        if CONFIG.mode == TradingMode.PAPER:
-            ltp = self._get_ltp(symbol) if self._get_ltp else None
-            fill_price = ltp if ltp and ltp > 0 else position.entry_price
-        _log.info(
-            "ORDER_REQUEST | symbol=%s transaction_type=%s quantity=%d order_type=MARKET price=%.2f trigger_price=None product=%s exchange=%s caller=_fire_market_exit reason=%s",
-            symbol, transaction_type, position.quantity, fill_price, CONFIG.capital.product_type, CONFIG.instrument.option_exchange, reason,
+        transaction_type = self._exit_txn(position)  # SELL for bought options
+        buffer_pct = CONFIG.trade_mgmt.exit_limit_buffer_pct
+        exit_states = (
+            PositionState.EXIT_LIMIT_PLACED, PositionState.EXIT_LIMIT_PARTIAL,
+            PositionState.EXIT_MARKET_FALLBACK, PositionState.EXIT_PENDING,
         )
+
+        # Duplicate-exit guard: never place a second exit while one is pending.
+        if position.exit_order_id and position.state in exit_states:
+            self._reconcile_position(position)
+            if position.state == PositionState.CLOSED:
+                self._finalize_closed_position(symbol, position)
+                return
+            _log.info("Exit already pending for %s order_id=%s — not duplicating",
+                      symbol, position.exit_order_id)
+            return
+
+        # MARKET price: 0.0 live (broker decides), LTP in paper so the simulated
+        # fill is not recorded at 0.0.
+        market_price = 0.0
+        if CONFIG.mode == TradingMode.PAPER:
+            ltp0 = self._get_ltp(symbol) if self._get_ltp else None
+            market_price = ltp0 if ltp0 and ltp0 > 0 else position.entry_price
+
+        # Attempt a MARKET exit first (fastest path).
         try:
             order_id = self.kite.place_order(
                 tradingsymbol=symbol,
@@ -1482,31 +1592,84 @@ class OrderManager:
                 quantity=position.quantity,
                 product=CONFIG.capital.product_type,
                 order_type="MARKET",
-                price=fill_price,
-                market_protection="PRICE",
+                price=market_price,
             )
         except Exception:
-            _log.exception("Failed to place market exit for %s — falling back to LIMIT", symbol)
+            _log.exception(
+                "MARKET exit rejected for %s (reason=%s) — using marketable LIMIT SELL fallback",
+                symbol, reason,
+            )
+            self._reconcile_position(position)
+            if position.state == PositionState.CLOSED:
+                self._finalize_closed_position(symbol, position)
+                return
+            if position.exit_order_id and position.state in exit_states:
+                _log.info("Existing exit %s still pending — not duplicating fallback",
+                          position.exit_order_id)
+                return
+            broker_qty = self._get_broker_position_quantity(symbol)
+            remaining = self._remaining_exit_qty(position, broker_qty)
+            if remaining <= 0:
+                _log.info("No remaining qty to exit for %s (broker_qty=%s) — skipping fallback",
+                          symbol, broker_qty)
+                return
             ltp = self._get_ltp(symbol) if self._get_ltp else None
-            limit_price = ltp if ltp and ltp > 0 else (fill_price or position.entry_price)
-            if ltp:
-                limit_price = ltp + 20  # aggressive limit to ensure fill
+            if not ltp or ltp <= 0:
+                ltp = position.exit_avg_price or position.entry_price
+            tick = self._get_tick_size(symbol)
+            limit_price = self._marketable_sell_limit_price(
+                ltp, buffer_pct, tick
+            )
+            _log.info(
+                "ORDER_REQUEST | symbol=%s transaction_type=%s quantity=%d order_type=LIMIT "
+                "price=%.2f caller=_fire_market_exit reason=%s ltp=%.2f tick=%.2f (MARKET rejected)",
+                symbol, transaction_type, remaining, limit_price, reason, ltp or 0.0, tick,
+            )
             try:
                 order_id = self.kite.place_order(
                     tradingsymbol=symbol,
                     exchange=CONFIG.instrument.option_exchange,
                     transaction_type=transaction_type,
-                    quantity=position.quantity,
+                    quantity=remaining,
                     product=CONFIG.capital.product_type,
                     order_type="LIMIT",
-                    price=round(limit_price, 2),
+                    price=limit_price,
                 )
             except Exception:
                 _log.exception("LIMIT fallback also failed for %s — emergency exit blocked", symbol)
+                self._reset_exit_to_open(position)
                 return
+            with self._lock:
+                position.exit_order_id = order_id
+                position.exit_limit_order_id = order_id
+                position.exit_reason = reason
+                position.exit_requested_quantity = remaining
+                position.exit_requested_at = datetime.now().isoformat()
+                position.exit_filled_quantity = 0
+                position.exit_remaining_quantity = remaining
+                position.state = PositionState.EXIT_LIMIT_PLACED
+                position.exit_market_fallback_used = True
+                position.exit_fallback_quantity = remaining
+                self._exit_order_ids[symbol] = order_id
+            log_structured(
+                "EXIT_LIMIT_PLACED",
+                symbol=symbol,
+                side=position.side.value,
+                position_quantity=position.quantity,
+                exit_reason=reason,
+                strategy_exit_price=round(position.entry_price, 2),
+                limit_price=limit_price,
+                buffer_pct=buffer_pct,
+                limit_order_id=order_id,
+                filled_quantity=0,
+                remaining_quantity=remaining,
+                timeout_seconds=CONFIG.order.exit_limit_timeout_sec,
+                fallback_used=True,
+                final_exit_status="PENDING",
+            )
+            return
 
-        _log.info("Market exit order placed: %s reason=%s order_id=%s", symbol, reason, order_id)
-
+        # MARKET accepted.
         with self._lock:
             position.exit_order_id = order_id
             position.exit_reason = reason
@@ -1518,7 +1681,6 @@ class OrderManager:
             position.exit_market_fallback_used = True
             position.exit_fallback_quantity = position.quantity
             self._exit_order_ids[symbol] = order_id
-
         log_structured(
             "EXIT_MARKET_FALLBACK",
             symbol=symbol,
@@ -1527,11 +1689,11 @@ class OrderManager:
             exit_reason=reason,
             strategy_exit_price=round(position.entry_price, 2),
             limit_price=None,
-            buffer_pct=CONFIG.trade_mgmt.exit_limit_buffer_pct,
-            limit_order_id=position.exit_limit_order_id,
+            buffer_pct=buffer_pct,
+            limit_order_id=None,
             filled_quantity=0,
             remaining_quantity=position.quantity,
-            timeout_seconds=CONFIG.order.exit_limit_timeout_sec,
+            timeout_seconds=CONFIG.order.fill_confirmation_timeout_sec,
             fallback_used=True,
             final_exit_status="PENDING",
         )
@@ -1584,76 +1746,136 @@ class OrderManager:
         self._fire_market_exit(symbol, position, reason)
 
     def _execute_market_fallback(self, symbol: str, position: Position, reason: str, quantity: int | None = None) -> None:
-        remaining = quantity if quantity is not None else position.exit_remaining_quantity
-        if remaining <= 0:
+        # Duplicate guard: if the original exit order already filled/completed, stop.
+        if position.exit_order_id:
+            status = self._get_order_status(position.exit_order_id)
+            if status in ("COMPLETE", "FILLED"):
+                self._reconcile_position(position)
+                if position.state == PositionState.CLOSED:
+                    self._finalize_closed_position(symbol, position)
+                    return
+
+        base_remaining = quantity if quantity is not None else position.exit_remaining_quantity
+        if base_remaining <= 0:
             self._reconcile_position(position)
             if position.state == PositionState.CLOSED:
                 self._finalize_closed_position(symbol, position)
             return
 
+        broker_qty = self._get_broker_position_quantity(symbol)
+        remaining = base_remaining
+        if broker_qty is not None and broker_qty > 0:
+            remaining = min(base_remaining, broker_qty)
+        elif broker_qty == 0:
+            _log.info("Broker qty 0 for %s — nothing to exit in fallback", symbol)
+            self._reconcile_position(position)
+            if position.state == PositionState.CLOSED:
+                self._finalize_closed_position(symbol, position)
+            return
+        if remaining <= 0:
+            return
+
         if not self._can_send_exit(position):
-            _log.warning("Cannot send MARKET fallback for %s: cannot send exit", symbol)
+            _log.warning("Cannot send MARKET fallback for %s: state=%s", symbol, position.state.value)
             return
 
         transaction_type = self._exit_txn(position)
-        order_kwargs = dict(
-            tradingsymbol=symbol,
-            exchange=CONFIG.instrument.option_exchange,
-            transaction_type=transaction_type,
-            quantity=remaining,
-            product=CONFIG.capital.product_type,
-            order_type="MARKET",
-        )
+        # MARKET price: 0.0 live, LTP in paper so simulated fills aren't 0.0.
+        market_price = 0.0
         if CONFIG.mode == TradingMode.PAPER:
-            ltp = self._get_ltp(symbol) if self._get_ltp else None
-            if ltp and ltp > 0:
-                order_kwargs["price"] = round(ltp, 2)
+            ltp0 = self._get_ltp(symbol) if self._get_ltp else None
+            market_price = ltp0 if ltp0 and ltp0 > 0 else (position.entry_price or position.exit_avg_price)
         try:
-            order_id = self.kite.place_order(**order_kwargs)
+            order_id = self.kite.place_order(
+                tradingsymbol=symbol,
+                exchange=CONFIG.instrument.option_exchange,
+                transaction_type=transaction_type,
+                quantity=remaining,
+                product=CONFIG.capital.product_type,
+                order_type="MARKET",
+                price=market_price,
+            )
+        except Exception:
+            _log.exception("MARKET fallback rejected for %s — trying marketable LIMIT SELL", symbol)
+            ltp = self._get_ltp(symbol) if self._get_ltp else None
+            if not ltp or ltp <= 0:
+                ltp = position.exit_avg_price or position.entry_price
+            tick = self._get_tick_size(symbol)
+            limit_price = self._marketable_sell_limit_price(
+                ltp, CONFIG.trade_mgmt.exit_limit_buffer_pct, tick
+            )
+            try:
+                order_id = self.kite.place_order(
+                    tradingsymbol=symbol,
+                    exchange=CONFIG.instrument.option_exchange,
+                    transaction_type=transaction_type,
+                    quantity=remaining,
+                    product=CONFIG.capital.product_type,
+                    order_type="LIMIT",
+                    price=limit_price,
+                )
+            except Exception:
+                _log.exception("LIMIT fallback also failed for %s — reverting to OPEN", symbol)
+                self._reset_exit_to_open(position)
+                return
             with self._lock:
                 position.exit_order_id = order_id
+                position.exit_limit_order_id = order_id
                 position.exit_reason = reason
                 position.exit_requested_quantity = remaining
                 position.exit_requested_at = datetime.now().isoformat()
                 position.exit_filled_quantity = 0
                 position.exit_remaining_quantity = remaining
-                position.state = PositionState.EXIT_MARKET_FALLBACK
+                position.state = PositionState.EXIT_LIMIT_PLACED
                 position.exit_market_fallback_used = True
                 position.exit_fallback_quantity = remaining
                 self._exit_order_ids[symbol] = order_id
-
             log_structured(
-                "EXIT_MARKET_FALLBACK",
+                "EXIT_LIMIT_PLACED",
                 symbol=symbol,
                 side=position.side.value,
                 position_quantity=position.quantity,
                 exit_reason=reason,
                 strategy_exit_price=round(position.exit_avg_price, 2) if position.exit_avg_price > 0 else round(position.entry_price, 2),
-                limit_price=None,
+                limit_price=limit_price,
                 buffer_pct=CONFIG.trade_mgmt.exit_limit_buffer_pct,
-                limit_order_id=position.exit_limit_order_id,
+                limit_order_id=order_id,
                 filled_quantity=0,
                 remaining_quantity=remaining,
                 timeout_seconds=CONFIG.order.exit_limit_timeout_sec,
                 fallback_used=True,
                 final_exit_status="PENDING",
             )
-        except Exception:
-            _log.exception("Failed to place MARKET fallback for %s", symbol)
-            with self._lock:
-                if position.state == PositionState.EXIT_MARKET_FALLBACK:
-                    position.state = PositionState.OPEN
-                    position.exit_order_id = None
-                    position.exit_limit_order_id = None
-                    position.exit_reason = ""
-                    position.exit_requested_quantity = 0
-                    position.exit_filled_quantity = 0
-                    position.exit_remaining_quantity = 0
-                    position.exit_avg_price = 0.0
-                    position.exit_requested_at = None
-                    position.exit_filled_at = None
-                    position.exit_market_fallback_used = False
-                    position.exit_fallback_quantity = 0
+            return
+
+        # MARKET accepted.
+        with self._lock:
+            position.exit_order_id = order_id
+            position.exit_reason = reason
+            position.exit_requested_quantity = remaining
+            position.exit_requested_at = datetime.now().isoformat()
+            position.exit_filled_quantity = 0
+            position.exit_remaining_quantity = remaining
+            position.state = PositionState.EXIT_MARKET_FALLBACK
+            position.exit_market_fallback_used = True
+            position.exit_fallback_quantity = remaining
+            self._exit_order_ids[symbol] = order_id
+        log_structured(
+            "EXIT_MARKET_FALLBACK",
+            symbol=symbol,
+            side=position.side.value,
+            position_quantity=position.quantity,
+            exit_reason=reason,
+            strategy_exit_price=round(position.exit_avg_price, 2) if position.exit_avg_price > 0 else round(position.entry_price, 2),
+            limit_price=None,
+            buffer_pct=CONFIG.trade_mgmt.exit_limit_buffer_pct,
+            limit_order_id=position.exit_limit_order_id,
+            filled_quantity=0,
+            remaining_quantity=remaining,
+            timeout_seconds=CONFIG.order.fill_confirmation_timeout_sec,
+            fallback_used=True,
+            final_exit_status="PENDING",
+        )
 
     # ------------------------------------------------------------
     # FORCE SQUARE-OFF — SAFE

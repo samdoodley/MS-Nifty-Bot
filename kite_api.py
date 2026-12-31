@@ -376,9 +376,6 @@ class KiteAPI:
         variety = kwargs.get('variety', 'regular')
         disclosed_quantity = kwargs.get('disclosed_quantity')
         tag = kwargs.get('tag')
-        # Kite rejects MARKET orders without market protection; default it on so
-        # emergency/market exits never fail with this InputException.
-        market_protection = kwargs.get('market_protection') or ('PRICE' if order_type == 'MARKET' else None)
 
         if self._paper_mode:
             order_id = f"PAPER_{abs(hash(str(kwargs) + str(datetime.now())))}"
@@ -425,43 +422,33 @@ class KiteAPI:
             _log.info("[PAPER] Order placed: %s %s %s qty=%s @%s type=%s status=%s", order_id, transaction_type, tradingsymbol, requested_qty, price or trigger_price, order_type, order['status'])
             return order_id
 
+        # Installed KiteConnect SDK (5.0.1) does NOT support a `market_protection`
+        # kwarg on place_order()/placeOrderFullResponse(). Passing it would raise a
+        # local TypeError (not a broker rejection), so it is intentionally omitted.
+        # Emergency exits attempt MARKET first; order_manager falls back to a
+        # marketable LIMIT SELL if the broker rejects it. LIMIT orders never get it.
         try:
-            if hasattr(self.kite, 'placeOrderFullResponse'):
-                payload = {
-                    'variety': variety,
-                    'exchange': exchange,
-                    'tradingsymbol': tradingsymbol,
-                    'transactiontype': transaction_type,
-                    'quantity': str(quantity),
-                    'producttype': product,
-                    'ordertype': order_type,
-                    'price': str(price),
-                    'triggerprice': str(trigger_price),
-                    'duration': validity,
-                    'marketprotection': market_protection or 'PRICE',
-                }
-                response = self.kite.placeOrderFullResponse(payload)
-            else:
-                response = self.kite.place_order(
-                    variety=variety,
-                    exchange=exchange,
-                    tradingsymbol=tradingsymbol,
-                    transaction_type=transaction_type,
-                    quantity=quantity,
-                    product=product,
-                    order_type=order_type,
-                    price=price,
-                    trigger_price=trigger_price,
-                    validity=validity,
-                    disclosed_quantity=disclosed_quantity,
-                    tag=tag,
-                    market_protection=market_protection,
-                )
+            response = self.kite.place_order(
+                variety=variety,
+                exchange=exchange,
+                tradingsymbol=tradingsymbol,
+                transaction_type=transaction_type,
+                quantity=quantity,
+                product=product,
+                order_type=order_type,
+                price=0.0 if (order_type == "MARKET" and not self._paper_mode) else price,
+                trigger_price=trigger_price,
+                validity=validity,
+                disclosed_quantity=disclosed_quantity,
+                tag=tag,
+            )
             if isinstance(response, dict):
                 data = response.get('data') or {}
                 order_id = data.get('orderid') or data.get('order_id')
                 if order_id is not None:
+                    _log.info("LIVE order placed: order_id=%s type=%s symbol=%s qty=%d", order_id, order_type, tradingsymbol, quantity)
                     return str(order_id)
+            _log.info("LIVE order placed: response=%s", response)
             return str(response)
         except Exception:
             _log.exception("Failed to place order")

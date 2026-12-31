@@ -1038,10 +1038,9 @@ class TestPaperModeGuard(unittest.TestCase):
             "NFO:TESTCE": {"instrument_token": 123456}
         }
         kite.kite = MagicMock()
-        kite.kite.placeOrderFullResponse.return_value = {
-            "status": True,
-            "data": {"orderid": "order123"},
-        }
+        # Installed KiteConnect SDK 5.0.1 exposes place_order() (not
+        # placeOrderFullResponse); the wrapper must route through it.
+        kite.kite.place_order.return_value = {"data": {"orderid": "order123"}}
         
         result = kite.place_order(
             tradingsymbol="TESTCE",
@@ -1053,7 +1052,10 @@ class TestPaperModeGuard(unittest.TestCase):
             price=100.0,
         )
         self.assertEqual(result, "order123")
-        kite.kite.placeOrderFullResponse.assert_called_once()
+        kite.kite.place_order.assert_called_once()
+        # LIMIT orders must not carry the unsupported market_protection kwarg
+        self.assertNotIn("market_protection", kite.kite.place_order.call_args.kwargs)
+        self.assertNotIn("marketprotection", kite.kite.place_order.call_args.kwargs)
 
     def test_paper_mode_simulates_modify_order(self):
         kite = KiteAPI.__new__(KiteAPI)
