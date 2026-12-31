@@ -1483,10 +1483,27 @@ class OrderManager:
                 product=CONFIG.capital.product_type,
                 order_type="MARKET",
                 price=fill_price,
+                market_protection="PRICE",
             )
         except Exception:
-            _log.exception("Failed to place market exit for %s", symbol)
-            return
+            _log.exception("Failed to place market exit for %s — falling back to LIMIT", symbol)
+            ltp = self._get_ltp(symbol) if self._get_ltp else None
+            limit_price = ltp if ltp and ltp > 0 else (fill_price or position.entry_price)
+            if ltp:
+                limit_price = ltp + 20  # aggressive limit to ensure fill
+            try:
+                order_id = self.kite.place_order(
+                    tradingsymbol=symbol,
+                    exchange=CONFIG.instrument.option_exchange,
+                    transaction_type=transaction_type,
+                    quantity=position.quantity,
+                    product=CONFIG.capital.product_type,
+                    order_type="LIMIT",
+                    price=round(limit_price, 2),
+                )
+            except Exception:
+                _log.exception("LIMIT fallback also failed for %s — emergency exit blocked", symbol)
+                return
 
         _log.info("Market exit order placed: %s reason=%s order_id=%s", symbol, reason, order_id)
 

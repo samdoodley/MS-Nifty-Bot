@@ -376,6 +376,9 @@ class KiteAPI:
         variety = kwargs.get('variety', 'regular')
         disclosed_quantity = kwargs.get('disclosed_quantity')
         tag = kwargs.get('tag')
+        # Kite rejects MARKET orders without market protection; default it on so
+        # emergency/market exits never fail with this InputException.
+        market_protection = kwargs.get('market_protection') or ('PRICE' if order_type == 'MARKET' else None)
 
         if self._paper_mode:
             order_id = f"PAPER_{abs(hash(str(kwargs) + str(datetime.now())))}"
@@ -435,6 +438,7 @@ class KiteAPI:
                     'price': str(price),
                     'triggerprice': str(trigger_price),
                     'duration': validity,
+                    'marketprotection': market_protection or 'PRICE',
                 }
                 response = self.kite.placeOrderFullResponse(payload)
             else:
@@ -451,6 +455,7 @@ class KiteAPI:
                     validity=validity,
                     disclosed_quantity=disclosed_quantity,
                     tag=tag,
+                    market_protection=market_protection,
                 )
             if isinstance(response, dict):
                 data = response.get('data') or {}
